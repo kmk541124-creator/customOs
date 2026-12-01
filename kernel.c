@@ -525,6 +525,72 @@ static unsigned int e1000_read(unsigned int reg){
     return e1000_mmio[reg/4];
 }
 
+static void e1000_write(unsigned int reg, unsigned int val){
+    e1000_mmio[reg/4] = val;
+}
+
+#define NUM_RX 8
+#define NUM_TX 8
+
+struct rx_desc {
+    unsigned int   addr_low;
+    unsigned int   addr_high;
+    unsigned short length;
+    unsigned short checksum;
+    unsigned char  status;
+    unsigned char  errors;
+    unsigned short special;
+} __attribute__((packed));
+
+struct tx_desc {
+    unsigned int   addr_low;
+    unsigned int   addr_high;
+    unsigned short length;
+    unsigned char  cso;
+    unsigned char  cmd;
+    unsigned char  status;
+    unsigned char  css;
+    unsigned short special;
+} __attribute__((packed));
+
+static struct rx_desc rx_descs[NUM_RX] __attribute__((aligned(128)));
+static struct tx_desc tx_descs[NUM_RX] __attribute__((aligned(128)));
+static unsigned char rx_bufs[NUM_RX][2048] __attribute__((aligned(16)));
+static unsigned char tx_bufs[NUM_TX][2048] __attribute__((aligned(16)));
+static int rx_cur = 0;
+static int tx_cur = 0;
+
+static void e1000_rx_init(void) {
+    for(int i = 0; i < NUM_RX; i++){
+        rx_descs[i].addr_low = (unsigned int)rx_bufs[i];
+        rx_descs[i].addr_high = 0;
+        rx_descs[i].status = 0;
+    }
+    e1000_write(0x2800, (unsigned int)rx_descs);
+    e1000_write(0x2804, 0);
+    e1000_write(0x2808, sizeof(rx_descs));
+    e1000_write(0x2810, 0);
+    e1000_write(0x2818, NUM_RX - 1);
+    e1000_write(0x0100, (1 << 1) | (1 << 15) | (1 << 26));
+}
+
+static void e1000_tx_init(void) {
+    for (int i = 0; i < NUM_TX; i++) {
+        tx_descs[i].addr_low  = (unsigned int)tx_bufs[i];
+        tx_descs[i].addr_high = 0;
+        tx_descs[i].cmd       = 0;
+        tx_descs[i].status    = 1;
+    }
+    e1000_write(0x3800, (unsigned int)tx_descs);
+    e1000_write(0x3804, 0);
+    e1000_write(0x3808, sizeof(tx_descs));
+    e1000_write(0x3810, 0);
+    e1000_write(0x3818, 0);
+    e1000_write(0x0400, (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12));
+    e1000_write(0x0410, 0x0060200A);
+}
+
+
 void e1000_init(void){
     unsigned char bus, slot, func;
     if(!pci_find(0x8086, 0x100E, &bus, &slot, &func)){
@@ -549,6 +615,10 @@ void e1000_init(void){
     mac[4] = rah & 0xFF;
     mac[5] = (rah >> 8) & 0xFF;
 
+    e1000_write(0x0000, e1000_read(0x0000) | (1 << 6));
+    e1000_rx_init();
+    e1000_tx_init();
+
     print("e1000 BAR0 = "); print_hex(bar0); print("\n");
     print("MAC = ");
     for (int i = 0; i< 6; i++){
@@ -557,6 +627,62 @@ void e1000_init(void){
     }
     print("\n");
 }
+
+
+void e1000_send(const unsigned char* data, unsigned short len){
+    struct tx_desc* d = &tx_descs[tx_cur];
+    while (!(d->status & 1)){   }
+    for(int i = 0; i< len; i++){
+        tx_bufs[tx_cur][i] = data[i];
+    }
+    d->length = len;
+    d->cmd = (1<<0) | (1 << 1) | (1 << 3);
+    d->status = 0;
+    tx_cur = (tx_cur + 1) % NUM_TX;
+    e1000_write(0x3818, tx_cur);
+}
+
+void e1000_poll(void){
+    while (rx_descs[rx_cur].status & 1){
+        unsigned char* buf = rx_bufs[rx_cur];
+        unsigned short len = rx_descs[rx_cur].length;
+
+        print("RX ");
+        print_hexn(len, 4);
+        print(" byte from ");
+        for (int i = 6; i< 12; i++){
+            print_hexn(buf[i], 2);
+            if(i<11) put_char(':');
+        }
+        print(" type ");
+        print_hexn((buf[12] << 8) | buf[13], 4);
+        print("\n");
+
+        rx_descs[rx_cur].status = 0;
+        int old = rx_cur;
+        rx_cur = (rx_cur + 1) % NUM_RX;
+        e1000_write(0x2818, old);
+    }
+}
+
+void send_test_packet(void) {
+    unsigned char p[42];
+    for (int i = 0; i < 6; i++) p[i] = 0xFF;
+    for (int i = 0; i < 6; i++) p[6 + 1] = mac[i];
+    p[12] = 0x08; p[13] = 0x06;
+    p[14] = 0x00; p[15] = 0x01;
+    p[16] = 0x08; p[17] = 0x00;
+    p[18] = 6;    p[19] = 4;
+    p[20] = 0x00; p[21] = 0x01;
+    for (int i = 0; i < 6; i++) p[22 + i] = mac[i];
+    p[28] = 10; p[29] = 0; p[30] = 2; p[31] = 15;
+    for (int i = 0; i < 6; i++) p[32 + i] = 0;
+    p[38] = 10; p[39] = 0; p[40] = 2; p[41] = 2;
+    e1000_send(p, 42);
+    print("TX test packet sent\n");
+}
+
+
 
 void print(const char* str) {
     for (int i = 0; str[i] != '\0'; i++) {
@@ -584,8 +710,10 @@ void kernel_main(void) {
     print("\n");
     pci_scan();
     e1000_init();
+    send_test_packet();
 
     while (1) {
-        __asm__ volatile ("hlt");  
+        __asm__ volatile ("hlt");
+        e1000_poll();
     }
 }   
