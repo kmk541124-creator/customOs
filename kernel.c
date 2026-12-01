@@ -1,0 +1,541 @@
+#define VGA_WIDTH  80
+#define VGA_HEIGHT 25
+
+static inline void outb(unsigned short port, unsigned char val){
+    __asm__ volatile ("out %0, %1" : : "a"(val), "Nd"(port));
+}   
+
+
+struct gdt_entry
+{
+    unsigned short limit_low;
+    unsigned short base_low;
+    unsigned char  base_mid;
+    unsigned char  access;
+    unsigned char  gran;
+    unsigned char  base_high;
+} __attribute__((packed));
+
+
+struct idt_entry{
+    unsigned short offset_low;
+    unsigned short selector;
+    unsigned char zero;
+    unsigned char type_attr;
+    unsigned short offset_high;
+} __attribute__((packed));
+
+struct idt_ptr {
+    unsigned short limit;
+    unsigned int base;
+} __attribute__((packed));
+
+static struct idt_entry idt[256];
+static struct idt_ptr ip;
+
+
+static void idt_set(int n, unsigned int handler){
+    idt[n].offset_low = handler & 0xFFFF;
+    idt[n].selector    = 0x08;
+    idt[n].zero        = 0;
+    idt[n].type_attr   = 0x8E;
+    idt[n].offset_high = (handler >> 16) & 0xFFFF;
+}
+
+static void pic_remap(void) {
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    outb(0x21, 0x20);
+    outb(0xA1, 0x28);
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    outb(0x21, 0xFC);
+    outb(0xA1, 0xFF);
+}
+
+struct gdt_ptr {
+    unsigned short limit;
+    unsigned int   base;
+} __attribute__((packed));
+
+static struct gdt_entry gdt[3];
+static struct gdt_ptr gp;
+
+
+static inline char inb(unsigned short port){
+    unsigned char ret;
+    __asm__ volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+static const char scancode_map[128] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',
+    0, 'a','s','d','f','g','h','j','k','l',';','\'','`',
+    0, '\\','z','x','c','v','b','n','m',',','.','/', 0,
+    '*', 0, ' '
+};
+
+static const char scancode_map_shift[128] = {
+    0, 27, '!','@','#','$','%','^','&','*','(',')','_','+','\b',
+    '\t','Q','W','E','R','T','Y','U','I','O','P','{','}','\n',
+    0, 'A','S','D','F','G','H','J','K','L',':','"','~',
+    0, '|','Z','X','C','V','B','N','M','<','>','?', 0,
+    '*', 0, ' '
+};
+
+
+static void gdt_set(int i, unsigned int base, unsigned int limit, unsigned char access, unsigned char gran){
+    gdt[i].base_low  = base & 0xFFFF;
+    gdt[i].base_mid  = (base >> 16) & 0xFF;
+    gdt[i].base_high = (base >> 24) & 0xFF;
+    gdt[i].limit_low = limit & 0xFFFF;
+    gdt[i].gran      = ((limit >> 16) & 0x0F) | (gran & 0xF0);
+    gdt[i].access    = access;
+}
+
+void gdt_init(void) {
+    gdt_set(0, 0, 0, 0, 0);
+    gdt_set(1, 0, 0xFFFFFFFF, 0x9A, 0xCF);
+    gdt_set(2, 0, 0xFFFFFFFF, 0x92, 0xCF);
+    gp.limit = sizeof(gdt) - 1;
+    gp.base  = (unsigned int)&gdt;
+    __asm__ volatile (
+        "lgdt %0\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "mov %%ax, %%ss\n"
+        "ljmp $0x08, $1f\n"
+        "1:\n"
+        : : "m"(gp) : "eax", "memory");
+}
+
+static volatile unsigned short* vag = (unsigned short*) 0xB8000;
+static int row = 0;
+static int col = 0;
+static unsigned char color = 0x0F;
+static int shift = 0;
+
+static void move_cusor(void) {
+    unsigned short pos = row * VGA_WIDTH + col;
+    outb(0x3D4, 0x0F);  
+    outb(0x3D5, (unsigned char)(pos & 0xFF));
+    outb(0x3D4, 0x0E);
+    outb(0x3D5, (unsigned char)(pos >> 8));
+}
+
+char get_key(void){
+    while(1) {
+        if(inb(0x64) & 1){
+            unsigned char sc = inb(0x60);
+            if(sc == 0x2A || sc == 0x36){ shift = 1; continue; }
+            if(sc == 0xAA || sc == 0xB6) {shift = 0; continue;}
+            if(sc == 0xCB){if(col == 0){row--; col = VGA_WIDTH;} else {col--;} move_cusor();}
+            if(sc == 0xCD){if(col == VGA_WIDTH){row++; col = 0;} else {col++;} move_cusor();}
+            if (sc & 0x80) continue;
+            char c;
+            if(shift){
+                c = scancode_map_shift[sc];
+            }else {
+                c = scancode_map[sc];
+            }
+            if (c) return c;
+        }
+    }
+}
+
+
+
+
+
+static unsigned short make_cell(char c, unsigned char cell_color) {
+    return (cell_color << 8) | (unsigned char) c;
+}
+
+
+
+void set_color(unsigned char fg, unsigned char bg) {
+    color = (bg << 4) | fg;
+}
+
+void clear_screen(void){
+    for(int i = 0; i != VGA_WIDTH * VGA_HEIGHT; i++){
+        vag[i] = make_cell(' ', color);
+    }
+    row = 0;
+    col = 0;
+}
+
+static void scroll(void) {
+    for (int y = 1; y < VGA_HEIGHT; y++) {
+        for (int x = 0; x < VGA_WIDTH; x++) {
+            vag[(y - 1) * VGA_WIDTH + x] = vag[y * VGA_WIDTH + x];
+        }
+    }
+    for (int x = 0; x < VGA_WIDTH; x++) {
+        vag[(VGA_HEIGHT - 1) * VGA_WIDTH + x] = make_cell(' ', color);
+    }
+    row = VGA_HEIGHT - 1;
+}
+
+
+static void new_Line(void){
+    col = 0;
+    row++;
+    if(row == VGA_HEIGHT){
+        scroll();
+    }
+    move_cusor();
+}
+
+
+void put_char(char c){
+    if (c == '\n'){
+        new_Line();
+        return;
+    }
+
+    if(c == '\b'){
+        vag[row * VGA_WIDTH + col - 1] = make_cell(' ', color);
+        col--;
+        move_cusor();
+        return;
+    }
+
+    vag[row * VGA_WIDTH + col] = make_cell(c, color);
+    col++;
+    if(col == VGA_WIDTH){
+        new_Line();
+    }
+    move_cusor();
+}
+
+void keyboard_handler(void) {
+    unsigned char sc = inb(0x60);
+    if (sc == 0x2A || sc == 0x36) shift = 1;
+    else if (sc == 0xAA || sc == 0xB6) shift = 0;
+    else if(sc == 0xCB){if(col == 0){row--; col = VGA_WIDTH;} else {col--;} move_cusor();}
+    else if(sc == 0xCD){if(col == VGA_WIDTH){row++; col = 0;} else {col++;} move_cusor();}
+    else if(sc == 0x0F)
+    {
+        col += 4;
+        if(col >= VGA_WIDTH){
+            row++;
+            col = 0;
+        }
+        move_cusor();
+    }
+    else if (!(sc & 0x80)) {
+        char c = shift ? scancode_map_shift[sc] : scancode_map[sc];
+        if (c) put_char(c);
+    }
+    outb(0x20, 0x20);
+}
+
+extern void irq1_stub(void);
+__asm__(
+    ".global irq1_stub\n"
+    "irq1_stub:\n"
+    "    pusha\n"
+    "    cld\n"
+    "    call keyboard_handler\n"
+    "    popa\n"
+    "    iret\n"
+);
+
+extern void irq0_stub(void);
+__asm__(
+    ".global irq0_stub\n"
+    "irq0_stub:\n"
+    "    pusha\n"
+    "    cld\n"
+    "    call timer_handler\n"
+    "    popa\n"
+    "    iret\n"
+);
+
+static void pit_init(unsigned int hz) {
+    unsigned int divisor = 1193182 / hz;
+    outb(0x43, 0x36);
+    outb(0x40, divisor & 0xFF);
+    outb(0x40, (divisor >> 8) & 0xFF);
+}
+
+struct regs {
+    unsigned int edi, esi, ebp, esp, ebx, edx, ecx, eax;
+    unsigned int int_no, err_code;
+    unsigned int eip, cs, eflags;
+};
+
+static const char* exception_names[32] = {
+    "Divide Error", "Debug", "NMI", "Breakpoint",
+    "Overflow", "Bound Range Exceeded", "Invalid Opcode", "Device Not Available",
+    "Double Fault", "Coprocessor Segment Overrun", "Invalid TSS", "Segment Not Present",
+    "Stack-Segment Fault", "General Protection Fault", "Page Fault", "Reserved",
+    "x87 Floating-Point", "Alignment Check", "Machine Check", "SIMD Floating-Point",
+    "Virtualization", "Control Protection", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor Injection", "VMM Communication", "Security", "Reserved"
+};
+
+static unsigned int page_directory[1024] __attribute__((aligned(4096)));
+static unsigned int first_page_table[1024] __attribute__((aligned(4096)));
+
+void paging_init(void){
+    for (int i = 0; i< 1024; i++){
+        first_page_table[i] = (i * 4096) | 0x3;
+    }
+    for(int i = 0; i < 1024; i++){
+        page_directory[i] = 0;
+    }
+    page_directory[0] = ((unsigned int)first_page_table) | 0x3;   // 맞는 코드
+
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(page_directory));
+
+    unsigned int cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 0x80000000;
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0));
+}
+
+void print(const char* str);
+
+static void print_hex(unsigned int n){
+    const char* digits = "0123456789ABCDEF";
+    print("0x");
+    for(int i = 28; i>=0; i-=4){
+        put_char(digits[(n>>i) & 0xF]);
+    }
+}
+    
+void exception_handler(struct regs* r){
+    set_color(0x0F, 0x04);
+    print("\n*** CPU EXCEPTION ***\n");
+    print(exception_names[r->int_no]);
+    print("\nint_no : "); print_hex(r->int_no);
+    print("\nerr    : "); print_hex(r->err_code);
+    print("\neip    : "); print_hex(r->eip);
+    if (r->int_no == 14) {
+        unsigned int cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        print("\ncr2    : "); print_hex(cr2);
+    }
+    print("\nSystem halted.");
+}
+
+extern unsigned int isr_table[32];
+
+
+void idt_init(void) {
+    pic_remap();
+    for(int i = 0; i<32; i++){
+        idt_set(i, isr_table[i]);
+    }
+    idt_set(0x20, (unsigned int)irq0_stub);
+    idt_set(0x21, (unsigned int)irq1_stub);
+    pit_init(100);
+    ip.limit = sizeof(idt) - 1;
+    ip.base  = (unsigned int)&idt;
+    __asm__ volatile ("lidt %0" : : "m"(ip));
+    __asm__ volatile ("sti");
+}
+
+static volatile unsigned int ticks = 0;
+static unsigned int senconds = 0;
+
+static void show_uptime(void){
+    unsigned int s = senconds;
+    int x = VGA_WIDTH - 1;
+    do {
+        vag[x] = make_cell('0' + (s % 10), 0x0E);
+        s /= 10;
+        x--;
+    } while( s > 0 );
+}
+
+void timer_handler(void){
+    ticks++;
+    if (ticks % 100 == 0){
+        senconds++;
+        show_uptime();
+    }
+    outb(0x20, 0x20);
+}
+
+#define HEAP_SIZE (1024 * 1024)
+
+struct block{
+    unsigned int size;
+    int free;
+    struct block* next;
+};
+
+static unsigned char heap[HEAP_SIZE] __attribute__((aligned(16)));
+static struct block* heap_head;
+
+void heap_init(void){
+    heap_head = (struct block*)heap;
+    heap_head->size = HEAP_SIZE - sizeof(struct block);
+    heap_head->free = 1;
+    heap_head->next = 0;
+}
+
+void* kmalloc(unsigned int size){
+    size = (size + 7) & ~7;
+    struct block* cur = heap_head;
+    while(cur){
+        if (cur->free && cur->size >= size){
+            if(cur->size >= size + sizeof(struct block) + 8){
+                struct block* rest = (struct block*)((unsigned char*)(cur+1) + size);
+                rest->size = cur->size - size - sizeof(struct block);
+                rest->free = 1;
+                rest->next = cur->next;
+                cur->size = size;
+                cur->next = rest;
+            }
+            cur->free = 0;
+            return (void*)(cur + 1);
+        }
+        cur = cur->next;
+    }
+    return 0;
+}
+
+void kfree(void* pr){
+    if(!pr) return;
+    struct block* b = (struct block*)pr - 1;
+    b->free = 1;
+    struct block* cur = heap_head;
+    while(cur && cur->next){
+        if(cur->free && cur->next->free){
+            cur->size += sizeof(struct block) + cur->next->size;
+            cur->next = cur->next->next;
+        } else{
+            cur = cur->next;
+        }
+    }
+}
+
+static inline void outl(unsigned short port, unsigned int val){
+    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline unsigned int inl(unsigned short port){
+    unsigned int ret;
+    __asm__ volatile ("inl %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+unsigned int pci_read(unsigned char bus, unsigned char slot, unsigned char func, unsigned char offset){
+    unsigned int address = 0x80000000 | ((unsigned int)bus << 16) | ((unsigned int)slot << 11) | ((unsigned int)func << 8) | (offset & 0xFC);
+    outl(0xCF8, address);
+    return inl(0xCFC);
+}
+
+static void print_hexn(unsigned int n, int digits){
+    const char* hex = "0123456789ABCDEF";
+    for(int i = (digits - 1)* 4; i>=0; i-=4){
+        put_char(hex[(n >> i) & 0xF]);
+    }
+}
+
+void pci_scan(void){
+    for (int bus = 0; bus < 256; bus++){
+        for(int slot = 0; slot < 32; slot++){
+            for(int fuc = 0; fuc < 8; fuc++){
+                unsigned int id = pci_read(bus, slot, fuc, 0x00);
+                unsigned short vendor = id & 0xFFFF;
+                if(vendor == 0xFFFF) continue;
+                unsigned short device = id >> 16;
+
+                unsigned int class_reg = pci_read(bus, slot, fuc, 0x08);
+                unsigned char class_code = class_reg >> 24;
+                unsigned char subclass = (class_reg >> 16) & 0xFF;
+                
+                print_hexn(bus, 2); put_char(':');
+                print_hexn(slot, 2); put_char('.');
+                print_hexn(fuc, 1); print("  ");
+                print_hexn(vendor, 4); put_char(':');
+                print_hexn(device, 4); print("  class ");
+                print_hexn(class_code, 2); put_char(':');
+                print_hexn(subclass, 2);
+                if (class_code == 0x02) print("  <- network");
+                print("\n");
+            }
+        }
+    }
+}
+
+
+void pci_write(unsigned char bus, unsigned char slot, unsigned char func, unsigned char offset, unsigned int val){
+    unsigned int address = 0x80000000 | ((unsigned int)bus << 16) | ((unsigned int) slot << 11) | ((unsigned int) func << 8) | (offset & 0xFC);
+
+    outl(0xCF8, address);
+    outl(0xCFC, val);
+}
+
+int pci_print(unsigned short vendor, unsigned short device, unsigned char* out_bus, unsigned char* out_slot, unsigned char* out_func){
+    for(int bus = 0; bus<256; bus++){
+        for(int slot = 0; bus<32; slot++){
+            for(int func = 0; func<8; func++){
+                unsigned int id = pci_read(bus, slot, func, 0x00);
+                if((id & 0xFFFF) == vendor && (id >> 16) == device){
+                    *out_bus = bus;
+                    *out_slot = slot;
+                    *out_func = func;
+                    return 1;
+                }
+            }
+        }
+    }
+}
+
+static unsigned int extra_tables[8][1024] __attribute__((aligned(4096)));
+static int extra_used = 0;
+
+void map_mmio(unsigned int phys, unsigned int size){
+    for (unsigned int addr = phys & ~0xFFF; addr < phys + size; addr += 4096){
+        unsigned int dir = addr >> 22;
+        unsigned int idx = (addr >> 12) & 0x3FF;
+        if (!(page_directory[dir] & 1)){
+            if(extra_used == 8){ print("no page table left\n"); return; }
+            for (int i = 0; i< 1024; i++) t[i] = 0;
+        }
+    }
+}
+
+void print(const char* str) {
+    for (int i = 0; str[i] != '\0'; i++) {
+        put_char(str[i]);
+    }
+}
+
+void kernel_main(void) {
+    gdt_init();
+    idt_init();
+    paging_init();
+    heap_init();
+    clear_screen();
+    print("Hello OS\n");
+
+    set_color(0x0A, 0x00);
+    print("green text\n");
+
+    set_color(0x0F, 0x01);
+    print("white on blue\n");
+    print("hello world!");
+
+    set_color(0x0F, 0x00);
+
+    print("\n");
+    pci_scan();
+
+    while (1) {
+        __asm__ volatile ("hlt");  
+    }
+}   
