@@ -479,7 +479,9 @@ void pci_write(unsigned char bus, unsigned char slot, unsigned char func, unsign
     outl(0xCFC, val);
 }
 
-int pci_print(unsigned short vendor, unsigned short device, unsigned char* out_bus, unsigned char* out_slot, unsigned char* out_func){
+
+
+int pci_find(unsigned short vendor, unsigned short device, unsigned char* out_bus, unsigned char* out_slot, unsigned char* out_func){
     for(int bus = 0; bus<256; bus++){
         for(int slot = 0; bus<32; slot++){
             for(int func = 0; func<8; func++){
@@ -493,6 +495,7 @@ int pci_print(unsigned short vendor, unsigned short device, unsigned char* out_b
             }
         }
     }
+    return 0;
 }
 
 static unsigned int extra_tables[8][1024] __attribute__((aligned(4096)));
@@ -504,9 +507,55 @@ void map_mmio(unsigned int phys, unsigned int size){
         unsigned int idx = (addr >> 12) & 0x3FF;
         if (!(page_directory[dir] & 1)){
             if(extra_used == 8){ print("no page table left\n"); return; }
-            for (int i = 0; i< 1024; i++) t[i] = 0;
+            unsigned int* t = extra_tables[extra_used++];
+            for (int i = 0; i < 1024; i++) t[i] = 0;
+            page_directory[dir] = (unsigned int)t | 0x3;
         }
+        unsigned int* table = (unsigned int*)(page_directory[dir] & ~0xFFF);
+        table[idx] = addr | 0x13;
     }
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(page_directory) : "memory");
+}
+
+
+static volatile unsigned int* e1000_mmio;
+static unsigned char mac[6];
+
+static unsigned int e1000_read(unsigned int reg){
+    return e1000_mmio[reg/4];
+}
+
+void e1000_init(void){
+    unsigned char bus, slot, func;
+    if(!pci_find(0x8086, 0x100E, &bus, &slot, &func)){
+        print("e1000 not found\n");
+        return;
+    }
+
+    unsigned int bar0 = pci_read(bus, slot, func, 0x10) & ~0xF;
+
+    unsigned int cmd = pci_read(bus, slot, func, 0x04);
+    pci_write(bus, slot, func, 0x04, cmd | 0x6);
+
+    map_mmio(bar0, 0x20000);
+    e1000_mmio = (volatile unsigned int*)bar0;
+
+    unsigned int ral = e1000_read(0x5400);
+    unsigned int rah = e1000_read(0x5404);
+    mac[0] = ral & 0xFF;
+    mac[1] = (ral >> 8) & 0xFF;
+    mac[2] = (ral >> 16) & 0xFF;
+    mac[3] = (ral >> 24) & 0xFF;
+    mac[4] = rah & 0xFF;
+    mac[5] = (rah >> 8) & 0xFF;
+
+    print("e1000 BAR0 = "); print_hex(bar0); print("\n");
+    print("MAC = ");
+    for (int i = 0; i< 6; i++){
+        print_hexn(mac[i], 2);
+        if(i<5) put_char(':');
+    }
+    print("\n");
 }
 
 void print(const char* str) {
@@ -534,6 +583,7 @@ void kernel_main(void) {
 
     print("\n");
     pci_scan();
+    e1000_init();
 
     while (1) {
         __asm__ volatile ("hlt");  
