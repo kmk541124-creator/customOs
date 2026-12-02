@@ -836,18 +836,6 @@ static void handle_udp(const unsigned char* src_mac, const unsigned char* src_ip
 #define TCP_PSH 0x08
 #define TCP_ACK 0x10
 
-#define TCP_LISTEN      0
-#define TCP_SYN_RCVD    1
-#define TCP_ESTABLISHED 2
-#define TCP_LAST_ACK    3
-
-static unsigned short tcp_port = 80;
-static int tcp_state = TCP_LISTEN;
-static unsigned char  peer_mac[6];
-static unsigned char  peer_ip[4];
-static unsigned short peer_port;
-static unsigned int   my_seq;
-static unsigned int   peer_seq;
 
 static unsigned short tcp_checksum(const unsigned char* src_ip, const unsigned char* det_ip, const unsigned char* seg, int len){
     unsigned char buf[12 + 1480];
@@ -872,89 +860,188 @@ static unsigned int get32(const unsigned char* p){
     return ((unsigned int)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
 
-static void tcp_send(unsigned char flags, const unsigned char* data, int len){
+
+#define TCP_FREE        0
+#define TCP_SYN_RCVD    1
+#define TCP_ESTABLISHED 2
+#define TCP_LAST_ACK    3
+#define TCP_FIN_WAIT    4
+
+#define MAX_CONN 8
+
+struct tcp_conn {
+    int            state;
+    unsigned char  mac[6];
+    unsigned char  ip[4];
+    unsigned short port;
+    unsigned int   my_seq;
+    unsigned int   peer_seq;
+};
+
+static struct tcp_conn conns[MAX_CONN];
+static unsigned short tcp_port = 80;
+
+static struct tcp_conn* find_coon(const unsigned char* ip, unsigned short port){
+    for(int i = 0; i< MAX_CONN; i++){
+        if(conns[i].state != TCP_FREE && conns[i].port == port && ip_equal(conns[i].ip, ip)){
+            return &conns[i];
+        }
+    }
+    return 0;
+}
+
+static struct tcp_conn* alloc_conn(void){
+    for(int i = 0; i<MAX_CONN; i++){
+        if(conns[i].state == TCP_FREE) return &conns[i];
+    }
+    return 0;
+}
+
+static void tcp_send(struct tcp_conn* c, unsigned char flags, const unsigned char* data, int len){
     unsigned char t[1480];
-    t[0] = tcp_port >> 8;  t[1] = tcp_port & 0xFF;
-    t[2] = peer_port >> 8; t[3] = peer_port & 0xFF;
-    put32(t + 4, my_seq);
-    put32(t + 8, peer_seq);
+    t[0] = tcp_port >> 8; t[1] = tcp_port & 0xFF;
+    t[2] = c->port >> 8;  t[3] = c->port & 0xFF;
+    put32(t + 4, c->my_seq);
+    put32(t + 8, c->peer_seq);
     t[12] = 5 << 4;
     t[13] = flags;
     t[14] = 0x20; t[15] = 0x00;
     t[16] = 0; t[17] = 0;
     t[18] = 0; t[19] = 0;
     for (int i = 0; i < len; i++) t[20 + i] = data[i];
-    unsigned short cs = tcp_checksum(my_ip, peer_ip, t, 20 + len);
+    unsigned short cs = tcp_checksum(my_ip, c->ip, t, 20 + len);
     t[16] = cs >> 8; t[17] = cs & 0xFF;
-    ip_send(peer_mac, peer_ip, 6, t, 20 + len);
+    ip_send(c->mac, c->ip, 6, t, 20 + len);
 
-    my_seq += len;
-    if (flags & (TCP_SYN | TCP_FIN)) my_seq += 1;
+    c->my_seq += len;
+    if (flags & (TCP_SYN | TCP_FIN)) c->my_seq += 1;
+}
+
+static void append_str(char* buf, int* pos, const char* s){
+    for(int i = 0; s[i]; i++) buf[(*pos)++] = s[i];
+}
+
+static void append_dec(char* buf, int* pos, unsigned int n){
+    char tmp[10];
+    int i = 0;
+    if(n == 0) {
+        buf[(*pos)++] = '0'; 
+        return;
+    }
+    while(n > 0){
+        tmp[i++] = '0' + (n % 10);
+        n /= 10;
+    }
+    while(i > 0){
+        buf[(*pos)++] = tmp[--i];
+    }
+}
+
+static unsigned int http_count = 0;
+
+static void http_handle(struct tcp_conn* c, const unsigned char* req, int len){
+    char path[64];
+    int p = 0;
+    if(len < 5 || req[0] != 'G' || req[1] != 'E' || req[2] != 'T' || req[3] != ' ') return;
+    for(int i = 4; i < len && req[i] != ' ' && p < 63; i++){
+        path[p++] = req[i];
+    }
+    path[p] = 0;    
+
+    print("HTTP: GET");
+    print(path);
+    print("\n");
+
+    char body[512];
+    int b = 0;
+    const char* status;
+    if(path[0] == '/' && path[1] == 0){
+        http_count++;
+        status = "200 OK";
+        append_str(body, &b, "<html><body><h1>Hello from customOs!</h1><p>uptime: ");
+
+        append_dec(body, &b, ticks/100);
+        append_str(body, &b, " s</p><p>request #");
+        append_dec(body, &b, http_count);
+        append_str(body, &b, "</p></body></html>");
+    } else {
+        status = "404 Not Found";
+        append_str(body, &b, "<h1>404 Not Found</h1>");
+    }
+
+    char resp[1024];
+    int r = 0;
+    append_str(resp, &r, "HTTP/1.1 ");
+    append_str(resp, &r, status);
+    append_str(resp, &r, "\r\nContent-Type: text/html\r\nContent-Length: ");
+    append_dec(resp, &r, b);
+    append_str(resp, &r, "\r\nConnection: close\r\n\r\n");
+    for (int i = 0; i < b; i++) resp[r++] = body[i];
+
+    tcp_send(c, TCP_ACK | TCP_PSH, (const unsigned char*)resp, r);
+    tcp_send(c, TCP_FIN | TCP_ACK, 0, 0);
+    c->state = TCP_FIN_WAIT;
 }
 
 static void handle_tcp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* t, int len){
     unsigned short src_port = (t[0] << 8) | t[1];
     unsigned short dst_port = (t[2] << 8) | t[3];
-    unsigned int seq = get32(t + 4);
-    int off = (t[12] >> 4) * 4;
-    unsigned char flags = t[13];
+    unsigned int   seq      = get32(t + 4);
+    int            off      = (t[12] >> 4) * 4;
+    unsigned char  flags    = t[13];
     const unsigned char* data = t + off;
     int data_len = len - off;
 
     if(dst_port != tcp_port) return;
 
-    if(flags & TCP_RST) {
-        tcp_state = TCP_LISTEN;
-        print("TCP: reset\n");
+    struct tcp_conn* c = find_coon(src_ip, src_port);
+
+    if(flags & TCP_SYN){
+        if(!c) c = alloc_conn();
+        if(!c) return;
+        for(int i = 0; i< 6; i++) c->mac[i] = src_mac[i];
+        for(int i = 0; i<4; i++) c->ip[i] = src_ip[i];
+        c->port     = src_port;
+        c->peer_seq = seq + 1;
+        c->my_seq   = 1000;
+        tcp_send(c, TCP_SYN | TCP_ACK, 0, 0);
+        c->state = TCP_SYN_RCVD;
         return;
     }
 
-    if (flags & TCP_SYN) {
-        for (int i = 0; i < 6; i++) peer_mac[i] = src_mac[i];
-        for (int i = 0; i < 4; i++) peer_ip[i]  = src_ip[i];
-        peer_port = src_port;
-        peer_seq  = seq + 1;
-        my_seq    = 1000;
-        tcp_send(TCP_SYN | TCP_ACK, 0, 0);
-        tcp_state = TCP_SYN_RCVD;
-        print("TCP: SYN from "); print_ip(src_ip); put_char(':'); print_dec(src_port); print("\n");
-        return;
-    }
+    if (!c) return;
 
-    if(tcp_state == TCP_SYN_RCVD && (flags & TCP_ACK)){
-        tcp_state = TCP_ESTABLISHED;
-        print("TCP: connected\n");
+    if(c->state == TCP_SYN_RCVD && (flags & TCP_ACK)){
+        c->state = TCP_ESTABLISHED;
     }
-
-    if(tcp_state == TCP_ESTABLISHED && data_len > 0){
-        if(seq == peer_seq){
-            print("TCP: data\n");
-            for(int i = 0; i< data_len; i++){
-                if(data[i] >= 32 && data[i] < 127) put_char(data[i]);
-            }
-            print("\n");
-            peer_seq += data_len;
-            tcp_send(TCP_ACK | TCP_PSH , data, data_len);
-        } else {
-            tcp_send(TCP_ACK , 0, 0);
+    
+    if(c->state == TCP_ESTABLISHED && data_len >0){
+        if(seq== c->peer_seq){
+            c->peer_seq += data_len;
+            http_handle(c, data, data_len);
+            if(c->state == TCP_ESTABLISHED) tcp_send(c, TCP_ACK, 0,0);
+        } else{
+            tcp_send(c, TCP_ACK, 0, 0);
         }
     }
 
-    if(tcp_state == TCP_ESTABLISHED && (flags & TCP_FIN)){
-        peer_seq += 1;
-        tcp_send(TCP_FIN | TCP_ACK, 0, 0);
-        tcp_state = TCP_LAST_ACK;
-        print("TCP: peer closed, FIN sent\n");
+    if(flags & TCP_FIN){
+        if(c->state == TCP_ESTABLISHED){
+            c->peer_seq += 1;
+            tcp_send(c, TCP_FIN | TCP_ACK, 0,0);
+            c->state = TCP_LAST_ACK;
+        } else if(c->state == TCP_LAST_ACK){
+            c->peer_seq = seq + data_len + 1;
+            tcp_send(c, TCP_ACK, 0,0);
+            c->state = TCP_FREE;
+        }
         return;
     }
-
-    if(tcp_state == TCP_LAST_ACK && (flags & TCP_ACK)){
-        tcp_state = TCP_LISTEN;
-        print("TCP: closed\n");
+    
+    if(c->state == TCP_LAST_ACK && (flags & TCP_ACK)){
+        c->state = TCP_FREE;
     }
 }
-
-
 
 
 static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, int len){
@@ -965,7 +1052,7 @@ static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, in
     if(!ip_equal(p+16, my_ip)) return;
     if (p[9] == 1) handle_icmp(src_mac, p + 12, p + hil, total - hil);
     else if (p[9] == 17) handle_udp(src_mac, p + 12, p + hil, total - hil);
-    else if (p[9] == 6) handle_tcp(src_mac, p + 12, p+hil, total-hil);
+    else if (p[9] == 6) handle_tcp(src_mac, p + 12, p+hil, total - hil);
 }
 
 static void net_handle(const unsigned char* f, int len){
