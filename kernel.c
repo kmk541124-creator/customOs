@@ -554,7 +554,7 @@ struct tx_desc {
 } __attribute__((packed));
 
 static struct rx_desc rx_descs[NUM_RX] __attribute__((aligned(128)));
-static struct tx_desc tx_descs[NUM_RX] __attribute__((aligned(128)));
+static struct tx_desc tx_descs[NUM_TX] __attribute__((aligned(128)));
 static unsigned char rx_bufs[NUM_RX][2048] __attribute__((aligned(16)));
 static unsigned char tx_bufs[NUM_TX][2048] __attribute__((aligned(16)));
 static int rx_cur = 0;
@@ -642,22 +642,172 @@ void e1000_send(const unsigned char* data, unsigned short len){
     e1000_write(0x3818, tx_cur);
 }
 
-void e1000_poll(void){
-    while (rx_descs[rx_cur].status & 1){
-        unsigned char* buf = rx_bufs[rx_cur];
-        unsigned short len = rx_descs[rx_cur].length;
+static unsigned char my_ip[4] = {10, 0, 2, 15};
+static unsigned char gw_ip[4] = {10, 0, 2, 2};
+static unsigned char gw_mac[6];
+static int gw_known = 0;
 
-        print("RX ");
-        print_hexn(len, 4);
-        print(" byte from ");
-        for (int i = 6; i< 12; i++){
-            print_hexn(buf[i], 2);
-            if(i<11) put_char(':');
+static void print_dec(unsigned int n){
+    char buf[10];
+    int i = 0;
+    if (n == 10) {
+        put_char('0');
+        return;
+    }
+
+    while(n > 0){
+        buf[i++] = '0' + (n % 10);
+        n /= 10;
+    }
+    while(i>0){
+        put_char(buf[--i]);
+    }
+}
+
+static void print_ip(const unsigned char* ip){
+    for(int i = 0; i< 4; i++){
+        print_dec(ip[i]);
+        if(i<3) put_char('.');
+    }
+}
+
+static int ip_equal(const unsigned char* a, const unsigned char* b){
+    for(int i = 0; i<4; i++){
+        if(a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static unsigned short checksum(const unsigned char* data, int len){
+    unsigned int sum = 0;
+    for(int i = 0; i+1<len; i+=2){
+        sum += (data[i] << 8) | data[i + 1];
+    }
+    if(len & 1) sum += data[len - 1] << 8;
+    while(sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return ~sum & 0xFFFF;
+}
+
+static void eth_send(const unsigned char* dst_mac, unsigned short type, const unsigned char* payload, int len){
+    unsigned char f[1514];
+    for(int i = 0; i< 6; i++){
+        f[i] = dst_mac[i];
+    }
+    for(int i = 0; i< 6; i++){
+        f[6 + i] = mac[i];
+    }
+    f[12] = type >> 8;
+    f[13] = type & 0xFF;
+    for(int i = 0; i< len; i++){
+        f[14 + i] = payload[i];
+    }
+    e1000_send(f, 14+len);
+}
+
+static void arp_send(unsigned short op, const unsigned char* dst_mac, const unsigned char* target_mac, const unsigned char* target_ip){
+    unsigned char a[28];
+    a[0] = 0x00; a[1] = 0x01;
+    a[2] = 0x08; a[3] = 0x00;
+    a[4] = 6;    a[5] = 4;
+    a[6] = op >> 8; a[7] = op & 0xFF;
+    for (int i = 0; i < 6; i++) a[8 + i]  = mac[i];
+    for (int i = 0; i < 4; i++) a[14 + i] = my_ip[i];
+    for (int i = 0; i < 6; i++) a[18 + i] = target_mac[i];
+    for (int i = 0; i < 4; i++) a[24 + i] = target_ip[i];
+    eth_send(dst_mac, 0x0806, a, 28);
+}
+
+static void handle_arp(const unsigned char* a){
+    unsigned short op = (a[6] << 8) | a[7];
+    const unsigned char* sender_mac = a + 8;
+    const unsigned char* sender_ip = a + 14;
+    const unsigned char* target_ip = a + 24;
+
+    if(op == 1 && ip_equal(target_ip, my_ip)){
+        arp_send(2, sender_mac, sender_mac, sender_ip);
+        print("ARP: ");
+        print_ip(sender_ip);
+        print(" asked for us, replied\n");
+    } else if(op == 2 && ip_equal(sender_ip, gw_ip)){
+        for(int i = 0; i< 6; i++){
+            gw_mac[i] = sender_mac[i];
         }
-        print(" type ");
-        print_hexn((buf[12] << 8) | buf[13], 4);
+        gw_known = 1;
+        print("ARP: gateway ");
+        print_ip(sender_ip);
+        print(" is ");
+        for(int i = 0; i<6; i++){
+            print_hexn(gw_mac[i], 2);
+            if(i<5) put_char(':');
+        }
         print("\n");
+    }
+}
 
+static unsigned short ip_id = 0;
+
+static void ip_send(const unsigned char* dst_mac, const unsigned char* dst_ip, unsigned char proto, const unsigned char* data, int len){
+    unsigned char p[1500];
+    int total = 20 + len;
+    p[0] = 0x45;
+    p[1] = 0;
+    p[2] = total >> 8; p[3] = total & 0xFF;
+    p[4] = ip_id >> 8; p[5] = ip_id & 0xFF;
+    ip_id++;
+    p[6] = 0x40; p[7] = 0;
+    p[8] = 64;
+    p[9] = proto;
+    p[10] = 0; p[11] = 0;
+    for (int i = 0; i < 4; i++) p[12 + i] = my_ip[i];
+    for (int i = 0; i < 4; i++) p[16 + i] = dst_ip[i];
+    unsigned short cs = checksum(p, 20);
+    p[10] = cs >> 8; p[11] = cs & 0xFF;
+    for (int i = 0; i < len; i++) p[20 + i] = data[i];
+    eth_send(dst_mac, 0x0800, p, total);
+}
+
+static void handle_icmp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* icmp, int len){
+    if(icmp[0] == 8){
+        unsigned char r[1480];
+        for(int i = 0; i< len; i++) r[i] = icmp[i];
+        r[0] = 0;
+        r[2] = 0;
+        r[3] = 0;
+        unsigned short cs = checksum(r, len);
+        r[2] = cs >> 8;
+        r[3] = cs & 0xFF;
+        ip_send(src_mac, src_ip, 1, r, len);
+        print("ICMP: ping from ");
+        print_ip(src_ip);
+        print(", reply sent\n");
+    } else if(icmp[0] == 0){
+        print("ICMP: pong from ");
+        print_ip(src_ip);
+        print(" seq ");
+        print_dec((icmp[6] << 8) | icmp[7]);
+        print("\n");
+    }
+}
+
+
+static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, int len){
+    if((p[0] >> 4) != 4) return;
+    int hil = (p[0] & 0x0F) * 4;
+    int total = (p[2] << 8) | p[3];
+    if(total > len) return;
+    if(!ip_equal(p+16, my_ip)) return;
+    if(p[9] == 1) handle_icmp(src_mac, p + 12, p+hil, total - hil);
+}
+
+static void net_handle(const unsigned char* f, int len){
+    unsigned short type = (f[12] << 8) | f[13];
+    if(type == 0x0806) handle_arp(f+14);
+    else if(type == 0x0800) handle_ipv4(f + 6, f + 14, len - 14);
+}
+
+void e1000_poll(void) {
+    while (rx_descs[rx_cur].status & 1) {
+        net_handle(rx_bufs[rx_cur], rx_descs[rx_cur].length);
         rx_descs[rx_cur].status = 0;
         int old = rx_cur;
         rx_cur = (rx_cur + 1) % NUM_RX;
@@ -665,24 +815,22 @@ void e1000_poll(void){
     }
 }
 
-void send_test_packet(void) {
-    unsigned char p[42];
-    for (int i = 0; i < 6; i++) p[i] = 0xFF;
-    for (int i = 0; i < 6; i++) p[6 + 1] = mac[i];
-    p[12] = 0x08; p[13] = 0x06;
-    p[14] = 0x00; p[15] = 0x01;
-    p[16] = 0x08; p[17] = 0x00;
-    p[18] = 6;    p[19] = 4;
-    p[20] = 0x00; p[21] = 0x01;
-    for (int i = 0; i < 6; i++) p[22 + i] = mac[i];
-    p[28] = 10; p[29] = 0; p[30] = 2; p[31] = 15;
-    for (int i = 0; i < 6; i++) p[32 + i] = 0;
-    p[38] = 10; p[39] = 0; p[40] = 2; p[41] = 2;
-    e1000_send(p, 42);
-    print("TX test packet sent\n");
+
+static unsigned short ping_seq = 0;
+
+void ping(const unsigned char* dst_ip){
+    unsigned char m[16];
+    m[0] = 8; m[1] = 0;
+    m[2] = 0; m[3] = 0;
+    m[4] = 0x12; m[5] = 0x34;
+    m[6] = ping_seq >> 8; m[7] = ping_seq & 0xFF;
+    ping_seq++;
+    for (int i = 8; i < 16; i++) m[i] = 'a' + i;
+    unsigned short cs = checksum(m, 16);
+    m[2] = cs >> 8; m[3] = cs & 0xFF;
+    ip_send(gw_mac, dst_ip, 1, m, 16);
+    print("ICMP: ping sent to "); print_ip(dst_ip); print("\n");
 }
-
-
 
 void print(const char* str) {
     for (int i = 0; str[i] != '\0'; i++) {
@@ -710,10 +858,17 @@ void kernel_main(void) {
     print("\n");
     pci_scan();
     e1000_init();
-    send_test_packet();
+    unsigned char bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    unsigned char zero[6]  = {0, 0, 0, 0, 0, 0};
+    arp_send(1, bcast, zero, gw_ip);
 
+    int pinged = 0;
     while (1) {
         __asm__ volatile ("hlt");
         e1000_poll();
+        if (gw_known && !pinged) {
+            ping(gw_ip);
+            pinged = 1;
+        }
     }
 }   
