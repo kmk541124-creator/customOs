@@ -650,7 +650,7 @@ static int gw_known = 0;
 static void print_dec(unsigned int n){
     char buf[10];
     int i = 0;
-    if (n == 10) {
+    if (n == 0) {
         put_char('0');
         return;
     }
@@ -789,6 +789,47 @@ static void handle_icmp(const unsigned char* src_mac, const unsigned char* src_i
     }
 }
 
+static void udp_send(const unsigned char* dst_mac, const unsigned char* dst_ip, unsigned short src_port, unsigned short dst_port, const unsigned char* data, int len){
+    unsigned char u[1480];
+    int total = 8 + len;
+    u[0] = src_port >> 8; u[1] = src_port & 0xFF;
+    u[2] = dst_port >> 8; u[3] = dst_port & 0xFF;
+    u[4] = total >> 8;    u[5] = total & 0xFF;
+    u[6] = 0;             u[7] = 0;
+    for (int i = 0; i < len; i++) u[8 + i] = data[i];
+    ip_send(dst_mac, dst_ip, 17, u, total);
+}
+
+static void handle_udp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* u, int len){
+    unsigned short src_port = (u[0] << 8) | u[1];
+    unsigned short dst_port = (u[2] << 8) | u[3];
+    unsigned short ulen     = (u[4] << 8) | u[5];
+
+    if(ulen<8 || ulen > len) return;
+    const unsigned char* data = u + 8;
+    int data_len = ulen - 8;
+
+    print("UDP: ");
+    print_ip(src_ip);
+    put_char(':');
+    print_dec(src_port);
+
+    print(" -> port ");
+    print_dec(dst_port);
+    print(" \"");
+    for(int i = 0; i<data_len; i++){
+        if(data[i] >= 32 && data[i] < 127){
+            put_char(data[i]);
+        }
+    }
+    print("\"\n");
+
+    if(dst_port == 7){
+        udp_send(src_mac, src_ip, dst_port, src_port, data, data_len);
+    }   
+
+}
+
 
 static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, int len){
     if((p[0] >> 4) != 4) return;
@@ -796,7 +837,8 @@ static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, in
     int total = (p[2] << 8) | p[3];
     if(total > len) return;
     if(!ip_equal(p+16, my_ip)) return;
-    if(p[9] == 1) handle_icmp(src_mac, p + 12, p+hil, total - hil);
+    if (p[9] == 1) handle_icmp(src_mac, p + 12, p + hil, total - hil);
+    else if (p[9] == 17) handle_udp(src_mac, p + 12, p + hil, total - hil);
 }
 
 static void net_handle(const unsigned char* f, int len){
