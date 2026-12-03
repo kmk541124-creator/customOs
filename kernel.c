@@ -873,21 +873,21 @@ static void dchp_send(unsigned int type){
 
 static void dhcp_handle(const unsigned char* d, int len){
     if(d[0] != 2) return;
-    for(int i = 0; i<4; i++){
-        if(d[i + 4] != c[i]) return;
+    for(int i = 0; i<4; i++){ 
+        if(d[i + 4] != c[i]) return; //검증 
     }
 
     unsigned char type = 0;
-    unsigned char router[4] = {0, 0, 0, 0};
-    int o = 240;
+    unsigned char router[4] = {0, 0, 0, 0}; // 뭐지 이게 내가 왜 만들었더라
+    int o = 240; // 시작 부분
     while (o < len && d[o] != 0xFF) {
         if (d[o] == 0) { o++; continue; }
-        unsigned char code = d[o];
-        unsigned char olen = d[o + 1];
-        const unsigned char* v = d + o + 2;
-        if (code == 53) type = v[0]; // ㅈ
-        if (code == 54) for (int i = 0; i < 4; i++) dchp_server[i] = v[i];
-        if (code == 3)  for (int i = 0; i < 4; i++) router[i] = v[i];
+        unsigned char code = d[o]; // 코드
+        unsigned char olen = d[o + 1]; //길이
+        const unsigned char* v = d + o + 2; // 어.... 아마도... 상태 코드
+        if (code == 53) type = v[0]; // ㅈ같은
+        if (code == 54) for (int i = 0; i < 4; i++) dchp_server[i] = v[i]; // ip주소 담아둘껄?
+        if (code == 3)  for (int i = 0; i < 4; i++) router[i] = v[i]; //이건 뭔지 진짜 모르겠다 왜 만들었었더라 이유가 있었는데
         o += 2 + olen;
     }
 
@@ -897,15 +897,15 @@ static void dhcp_handle(const unsigned char* d, int len){
         }
         dchp_send(3);
         dchp_state = 2;
-    } else if(type == 5 && dhcp_state == 2 ){
+    } else if(type == 5 && dhcp_state == 2 ){ // offer인지 상태 검사
         for(int i = 16; i<=19; i++){
-            my_ip[i-16] = d[i];
+            my_ip[i-16] = d[i]; // 내 ip
         }
-        for(int i = 0; i<4; i++){
-            gw_ip[i] = router[i];
+        for(int i = 0; i<4; i++){ //ACK일껄
+            gw_ip[i] = router[i]; // 이건 또 뭐야
         }
-        dchp_state = 3;
-        unsigned char bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}; //브로드캐스트 ㅅㅂ
+        dchp_state = 3; //REQUEST 상태 전환
+        unsigned char bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}; //브로드캐스트 ㅅㅂ 그놈의 브로드캐스트
         unsigned char zero[6] = {0,0,0,0,0,0}; // 이 새끼가 0추가한거
         arp_send(1, bcast, zero, gw_ip);
     }
