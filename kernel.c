@@ -812,7 +812,6 @@ static void udp_send(const unsigned char* dst_mac, const unsigned char* dst_ip, 
 
 unsigned char u[300];
 unsigned char c[4] = {0x37, 0x05, 0x00, 0xA0};
-static int dhcp_state = 0;
 unsigned char options[8] = {0x35, 0x1, 0x1, 0x37, 0x02, 0x01, 0x03, 0xff};
 unsigned char options_request[5] = {0x35, 0x1, 0x3, 0x32, 0x04};
 
