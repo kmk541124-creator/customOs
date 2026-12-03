@@ -650,8 +650,8 @@ void e1000_send(const unsigned char* data, unsigned short len){
     e1000_write(0x3818, tx_cur);
 }
 
-static unsigned char my_ip[4] = {10, 0, 2, 15};
-static unsigned char gw_ip[4] = {10, 0, 2, 2};
+static unsigned char my_ip[4] = {0, 0, 0, 0};
+static unsigned char gw_ip[4] = {0, 0, 0, 0};
 static unsigned char gw_mac[6];
 static int gw_known = 0;
 
@@ -797,6 +797,8 @@ static void handle_icmp(const unsigned char* src_mac, const unsigned char* src_i
     }
 }
 
+
+
 static void udp_send(const unsigned char* dst_mac, const unsigned char* dst_ip, unsigned short src_port, unsigned short dst_port, const unsigned char* data, int len){
     unsigned char u[1480];
     int total = 8 + len;
@@ -808,6 +810,108 @@ static void udp_send(const unsigned char* dst_mac, const unsigned char* dst_ip, 
     ip_send(dst_mac, dst_ip, 17, u, total);
 }
 
+unsigned char u[300];
+unsigned char c[4] = {0x37, 0x05, 0x00, 0xA0};
+static int dhcp_state = 0;
+unsigned char options[8] = {0x35, 0x1, 0x1, 0x37, 0x02, 0x01, 0x03, 0xff};
+unsigned char options_request[5] = {0x35, 0x1, 0x3, 0x32, 0x04};
+
+unsigned char dchp_server[4];
+unsigned char offer_ip[4];
+
+unsigned int dchp_state;
+
+static void dchp_send(unsigned int type){   
+    unsigned char bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+    unsigned char bcast_ip[4] = {0xFF,0xFF,0xFF,0xFF};
+    
+    unsigned char magic_cookie[4] = {0x63, 0x82, 0x53, 0x63};
+    
+    
+    u[0] = 1;
+    u[1] = 1;
+    u[2] = 6;
+    for(int i = 0; i < 4; i++){
+        u[i + 4] = c[i];
+    }
+    u[10] = 0x80;
+    u[11] = 0x00;
+    for(int i = 0; i<6; i++){
+        u[28 + i] = mac[i];
+    }
+
+    for(int i = 0; i<4; i++){
+        u[236+i] = magic_cookie[i];
+    }
+    if(type == 1){
+        for(int i = 0; i<8; i++){
+            u[240 + i] = options[i];
+        }
+    } else if(type == 3){
+        for(int i = 0; i< 5; i++){
+            u[240+i] = options_request[i];
+        }
+        for(int i = 0; i<4; i++){
+            u[245+i] = offer_ip[i];
+        }
+
+        u[249] = 0x36;
+        u[250] = 0x04;
+        for(int i = 0; i<4; i++){
+            u[251+i] = dchp_server[i];
+        }
+
+        u[255] = 0x37;
+        u[256] = 0x2;
+        u[257] = 0x1;
+        u[258] = 0x3;
+        u[259] = 0xFF;
+    }
+    udp_send(bcast, bcast_ip, 68, 67, u, 300);
+}
+
+
+static void dhcp_handle(const unsigned char* d, int len){
+    if(d[0] != 2) return;
+    for(int i = 0; i<4; i++){
+        if(d[i + 4] != c[i]) return;
+    }
+
+    unsigned char type = 0;
+    unsigned char router[4] = {0, 0, 0, 0};
+    int o = 240;
+    while (o < len && d[o] != 0xFF) {
+        if (d[o] == 0) { o++; continue; }
+        unsigned char code = d[o];
+        unsigned char olen = d[o + 1];
+        const unsigned char* v = d + o + 2;
+        if (code == 53) type = v[0]; // ㅈ
+        if (code == 54) for (int i = 0; i < 4; i++) dchp_server[i] = v[i];
+        if (code == 3)  for (int i = 0; i < 4; i++) router[i] = v[i];
+        o += 2 + olen;
+    }
+
+    if(type == 2 && dchp_state == 1){
+        for(int i = 16; i<=19; i++){
+            offer_ip[i-16] = d[i];
+        }
+        dchp_send(3);
+        dchp_state = 2;
+    } else if(type == 5 && dhcp_state == 2 ){
+        for(int i = 16; i<=19; i++){
+            my_ip[i-16] = d[i];
+        }
+        for(int i = 0; i<4; i++){
+            gw_ip[i] = router[i];
+        }
+        dchp_state = 3;
+        unsigned char bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}; //브로드캐스트 ㅅㅂ
+        unsigned char zero[6] = {0,0,0,0,0,0}; // 이 새끼가 0추가한거
+        arp_send(1, bcast, zero, gw_ip);
+    }
+
+}
+
 static void handle_udp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* u, int len){
     unsigned short src_port = (u[0] << 8) | u[1];
     unsigned short dst_port = (u[2] << 8) | u[3];
@@ -816,6 +920,11 @@ static void handle_udp(const unsigned char* src_mac, const unsigned char* src_ip
     if(ulen<8 || ulen > len) return;
     const unsigned char* data = u + 8;
     int data_len = ulen - 8;
+
+    if(dst_port == 68){
+        dhcp_handle(data, data_len);
+        return;
+    }
 
     print("UDP: ");
     print_ip(src_ip);
@@ -835,8 +944,12 @@ static void handle_udp(const unsigned char* src_mac, const unsigned char* src_ip
     if(dst_port == 7){
         udp_send(src_mac, src_ip, dst_port, src_port, data, data_len);
     }   
-
+    
 }
+
+
+
+
 
 #define TCP_FIN 0x01
 #define TCP_SYN 0x02
@@ -1057,7 +1170,8 @@ static void handle_ipv4(const unsigned char* src_mac, const unsigned char* p, in
     int hil = (p[0] & 0x0F) * 4;
     int total = (p[2] << 8) | p[3];
     if(total > len) return;
-    if(!ip_equal(p+16, my_ip)) return;
+    unsigned char bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+    if(!ip_equal(p+16, my_ip) && !ip_equal(p+16, bcast)) return;
     if (p[9] == 1) handle_icmp(src_mac, p + 12, p + hil, total - hil);
     else if (p[9] == 17) handle_udp(src_mac, p + 12, p + hil, total - hil);
     else if (p[9] == 6) handle_tcp(src_mac, p + 12, p+hil, total - hil);
@@ -1107,7 +1221,7 @@ static char line[SHELL_MAX];
 static int line_len = 0;
 
 static int str_eq(const char* a, const char* b){
-    while(*a && *b == *b) {a++; b++;}
+    while(*a && *a == *b) {a++; b++;}
     return *a==*b;
 }
 
@@ -1210,9 +1324,8 @@ void kernel_main(void) {
     print("\n");
     pci_scan();
     e1000_init();
-    unsigned char bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    unsigned char zero[6]  = {0, 0, 0, 0, 0, 0};
-    arp_send(1, bcast, zero, gw_ip);
+    dchp_send(1);
+    dchp_state = 1;
 
     print("> ");
     while (1) {
