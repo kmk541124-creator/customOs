@@ -215,24 +215,32 @@ void put_char(char c){
     move_cusor();
 }
 
-void keyboard_handler(void) {
+#define KBD_BUF 64
+static volatile char kbd_buf[KBD_BUF];
+static volatile int kbd_head = 0;
+static volatile int kbd_tail = 0;
+
+static void kbd_push(char c){
+    int next = (kbd_head + 1) % KBD_BUF;
+    if (next == kbd_tail) return;
+    kbd_buf[kbd_head] = c;
+    kbd_head = next;
+}
+
+static int kbd_pop(char* c){
+    if(kbd_tail == kbd_head) return 0;
+    *c = kbd_buf[kbd_tail];
+    kbd_tail = (kbd_tail + 1) % KBD_BUF;
+    return 1;
+}
+
+void keyboard_handler(void){
     unsigned char sc = inb(0x60);
-    if (sc == 0x2A || sc == 0x36) shift = 1;
+    if(sc == 0x2A || sc == 0x36) shift = 1;
     else if (sc == 0xAA || sc == 0xB6) shift = 0;
-    else if(sc == 0xCB){if(col == 0){row--; col = VGA_WIDTH;} else {col--;} move_cusor();}
-    else if(sc == 0xCD){if(col == VGA_WIDTH){row++; col = 0;} else {col++;} move_cusor();}
-    else if(sc == 0x0F)
-    {
-        col += 4;
-        if(col >= VGA_WIDTH){
-            row++;
-            col = 0;
-        }
-        move_cusor();
-    }
     else if (!(sc & 0x80)) {
         char c = shift ? scancode_map_shift[sc] : scancode_map[sc];
-        if (c) put_char(c);
+        if (c) kbd_push(c);
     }
     outb(0x20, 0x20);
 }
@@ -983,7 +991,7 @@ static void http_handle(struct tcp_conn* c, const unsigned char* req, int len){
     c->state = TCP_FIN_WAIT;
 }
 
-static void handle_tcp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* t, int len){
+static void handle_tcp(const unsigned char* src_mac, const unsigned char* src_ip, const unsigned char* t, int len){ //e1000_poll → net_handle → handle_ipv4 → handle_tcp 실행 순서
     unsigned short src_port = (t[0] << 8) | t[1];
     unsigned short dst_port = (t[2] << 8) | t[3];
     unsigned int   seq      = get32(t + 4);
@@ -1014,7 +1022,7 @@ static void handle_tcp(const unsigned char* src_mac, const unsigned char* src_ip
     if(c->state == TCP_SYN_RCVD && (flags & TCP_ACK)){
         c->state = TCP_ESTABLISHED;
     }
-    
+
     if(c->state == TCP_ESTABLISHED && data_len >0){
         if(seq== c->peer_seq){
             c->peer_seq += data_len;
@@ -1094,6 +1102,94 @@ void print(const char* str) {
     }
 }
 
+#define SHELL_MAX 64
+static char line[SHELL_MAX];
+static int line_len = 0;
+
+static int str_eq(const char* a, const char* b){
+    while(*a && *b == *b) {a++; b++;}
+    return *a==*b;
+}
+
+static int starts_with(const char* s, const char* prefix){
+    while(*prefix){
+        if(*s != *prefix) return 0;
+        s++; prefix++;
+    }
+    return 1;
+}
+
+static int parse_ip(const char* s, unsigned char* out) {
+    for (int i = 0; i < 4; i++) {
+        int n = 0, digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            n = n * 10 + (*s - '0');
+            s++; digits++;
+        }
+        if (digits == 0 || n > 255) return 0;
+        out[i] = n;
+        if (i < 3) {
+            if (*s != '.') return 0;
+            s++;
+        }
+    }
+    return *s == '\0';
+}
+
+static void cmd_conns(void) {
+    int count = 0;
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (conns[i].state == TCP_FREE) continue;
+        print_ip(conns[i].ip); put_char(':'); print_dec(conns[i].port);
+        print(" state "); print_dec(conns[i].state); print("\n");
+        count++;
+    }
+    if (count == 0) print("no connections\n");
+}
+
+static void shell_exec(void) {
+    line[line_len] = '\0';
+    if (line_len == 0) {
+    } else if (str_eq(line, "help")) {
+        print("help clear uptime ip ping <ip> conns\n");
+    } else if (str_eq(line, "clear")) {
+        clear_screen();
+    } else if (str_eq(line, "uptime")) {
+        print_dec(ticks / 100); print(" s\n");
+    } else if (str_eq(line, "ip")) {
+        print("ip "); print_ip(my_ip);
+        print("  gw "); print_ip(gw_ip);
+        print(gw_known ? " (MAC known)\n" : " (MAC unknown)\n");
+    } else if (starts_with(line, "ping ")) {
+        unsigned char target[4];
+        if (!parse_ip(line + 5, target)) print("usage: ping a.b.c.d\n");
+        else if (!gw_known) print("gateway MAC unknown\n");
+        else ping(target);
+    } else if (str_eq(line, "conns")) {
+        cmd_conns();
+    } else {
+        print("unknown command: "); print(line); print("\n");
+    }
+    line_len = 0;
+    print("> ");
+}
+
+static void shell_input(char c){
+    if(c == '\n'){
+        put_char('\n');
+        shell_exec();
+    } else if(c == '\b'){
+        if(line_len > 0){
+            line_len--;
+            put_char('\b');
+        }
+    } else if( c >= ' ' && line_len < SHELL_MAX - 1){
+        line[line_len++] = c;
+        put_char(c);
+    }
+}
+
+
 void kernel_main(void) {
     gdt_init();
     idt_init();
@@ -1118,13 +1214,11 @@ void kernel_main(void) {
     unsigned char zero[6]  = {0, 0, 0, 0, 0, 0};
     arp_send(1, bcast, zero, gw_ip);
 
-    int pinged = 0;
+    print("> ");
     while (1) {
         __asm__ volatile ("hlt");
         e1000_poll();
-        if (gw_known && !pinged) {
-            ping(gw_ip);
-            pinged = 1;
-        }
+        char c;
+        while (kbd_pop(&c)) shell_input(c);
     }
 }   
