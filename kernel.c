@@ -897,7 +897,7 @@ static void dhcp_handle(const unsigned char* d, int len){
         }
         dchp_send(3);
         dchp_state = 2;
-    } else if(type == 5 && dhcp_state == 2 ){ // offer인지 상태 검사
+    } else if(type == 5 && dchp_state ){ // offer인지 상태 검사
         for(int i = 16; i<=19; i++){
             my_ip[i-16] = d[i]; // 내 ip
         }
